@@ -233,7 +233,7 @@ class GatewayConnection extends EventEmitter {
   }
 
   dispatch(method, params = {}) {
-    if (this.state !== 'ready') return Promise.reject(Object.assign(new Error('gateway_not_ready'), { code: 'gateway_not_ready' }));
+    if (this.state !== 'ready') return Promise.reject(Object.assign(new Error('gateway_not_ready'), { code: 'gateway_not_ready', operationState: 'not-started' }));
     const requestId = crypto.randomUUID();
     const entry = { requestId, method, operationId: optionalText(params.operationId, 256), startedAt: new Date().toISOString(), accepted: null, events: [], resolve: null, reject: null };
     const promise = new Promise((resolve, reject) => {
@@ -290,7 +290,11 @@ export class GatewayControllerListener extends EventEmitter {
     this.server = tlsServer({ handshakeTimeout: this.handshakeTimeoutMs, ...serverOptions }, (socket) => this.onSocket(socket));
     this.server.on('connection', (socket) => this.trackSocket(socket));
     this.server.on('tlsClientError', (error, socket) => this.emit('tlsClientError', { error, socket }));
-    this.server.on('listening', () => this.emit('listening'));
+    this.server.on('listening', () => {
+      // DNS/bind completion can arrive after close during startup.
+      if (this.closing) { this.server.close(() => {}); return; }
+      this.emit('listening');
+    });
     this.server.on('close', () => this.emit('close'));
     this.server.on('error', (error) => this.emit('listenerError', error));
   }
@@ -495,13 +499,13 @@ export class GatewayControllerListener extends EventEmitter {
 
   dispatchProcessExec(gatewayId, params = {}) {
     const connection = this.liveGateway(gatewayId);
-    if (!connection) return Promise.reject(Object.assign(new Error('gateway_not_connected'), { code: 'gateway_not_connected' }));
+    if (!connection) return Promise.reject(Object.assign(new Error('gateway_not_connected'), { code: 'gateway_not_connected', operationState: 'not-started' }));
     return connection.dispatch('process.exec', params);
   }
 
   dispatchFilesystem(gatewayId, params = {}) {
     const connection = this.liveGateway(gatewayId);
-    if (!connection) return Promise.reject(Object.assign(new Error('gateway_not_connected'), { code: 'gateway_not_connected' }));
+    if (!connection) return Promise.reject(Object.assign(new Error('gateway_not_connected'), { code: 'gateway_not_connected', operationState: 'not-started' }));
     return connection.dispatch('filesystem.execute', params);
   }
 
