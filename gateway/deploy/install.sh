@@ -14,11 +14,12 @@ INSTALL_NODE=false
 WITH_CODEX=false
 WITH_CLAUDE=false
 WITH_GEMINI=false
+WITH_ANTIGRAVITY=false
 SERVICE=burrow-host-gateway.service
 SYSTEMCTL_OVERRIDE=${SYSTEMCTL:-}
 SYSTEMCTL=${SYSTEMCTL:-systemctl}
 
-usage() { echo "usage: $0 [--root DIRECTORY] [--source DIRECTORY] [--no-systemd] [--skip-account] [--restart] [--install-node] [--with-codex] [--with-claude] [--with-gemini]" >&2; }
+usage() { echo "usage: $0 [--root DIRECTORY] [--source DIRECTORY] [--no-systemd] [--skip-account] [--restart] [--install-node] [--with-codex] [--with-claude] [--with-gemini] [--with-antigravity]" >&2; }
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --root) ROOT=$2; shift 2 ;;
@@ -30,6 +31,7 @@ while [ "$#" -gt 0 ]; do
     --with-codex) WITH_CODEX=true; shift ;;
     --with-claude) WITH_CLAUDE=true; shift ;;
     --with-gemini) WITH_GEMINI=true; shift ;;
+    --with-antigravity) WITH_ANTIGRAVITY=true; shift ;;
     *) usage; exit 2 ;;
   esac
 done
@@ -56,6 +58,7 @@ fi
 [ ! -f "$(root_path /opt/burrow-host-gateway/.with-codex)" ] || WITH_CODEX=true
 [ ! -f "$(root_path /opt/burrow-host-gateway/.with-claude)" ] || WITH_CLAUDE=true
 [ ! -f "$(root_path /opt/burrow-host-gateway/.with-gemini)" ] || WITH_GEMINI=true
+[ ! -f "$(root_path /opt/burrow-host-gateway/.with-antigravity)" ] || WITH_ANTIGRAVITY=true
 . "$SOURCE/deploy/service-common.sh"
 if [ "$RESTART" = true ]; then
   [ "$NO_SYSTEMD" = false ] && { [ "$ROOT" = / ] || [ -n "$SYSTEMCTL_OVERRIDE" ]; } || {
@@ -72,6 +75,9 @@ ensure_package_node "$ROOT" "$INSTALL_NODE"
 validate_package "$SOURCE"
 if [ "$WITH_CODEX" = true ] || [ "$WITH_CLAUDE" = true ] || [ "$WITH_GEMINI" = true ]; then
   command -v npm >/dev/null || { echo "npm required for opted-in CLI provisioning" >&2; exit 1; }
+fi
+if [ "$WITH_ANTIGRAVITY" = true ]; then
+  for tool in curl sha512sum node uname; do command -v "$tool" >/dev/null || { echo "$tool required for Antigravity provisioning" >&2; exit 1; }; done
 fi
 if [ "$RESTART" = true ]; then
   echo "Updating Mini Node Goblin: restarting the service will disconnect the host and stop service-owned child processes."
@@ -127,6 +133,27 @@ if [ "$WITH_GEMINI" = true ]; then
   npm install --global --prefix "$GEMINI_PREFIX" --no-audit --no-fund @google/gemini-cli@latest
   "$GEMINI_PREFIX/bin/gemini" --version || { echo "Installed Gemini launcher verification failed" >&2; exit 1; }
 fi
+if [ "$WITH_ANTIGRAVITY" = true ]; then
+  AGY_ARCH=$(uname -m)
+  case "$AGY_ARCH" in x86_64|amd64) AGY_ARCH=amd64 ;; aarch64|arm64) AGY_ARCH=arm64 ;; *) echo "Unsupported Antigravity architecture: $AGY_ARCH" >&2; exit 1 ;; esac
+  AGY_ROOT=$(root_path /usr/local)
+  AGY_TMP=$(mktemp -d)
+  trap 'rm -rf "$AGY_TMP"' EXIT
+  AGY_MANIFEST_URL="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_${AGY_ARCH}.json"
+  curl -fsS --connect-timeout 15 --max-time 45 "$AGY_MANIFEST_URL" -o "$AGY_TMP/manifest.json"
+  node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const u=new URL(m.url); if(u.origin!=="https://storage.googleapis.com"||!u.pathname.startsWith("/antigravity-public/antigravity-cli/")||u.username||u.password||!/^\d+\.\d+\.\d+$/.test(m.version)||!/^[a-fA-F0-9]{128}$/.test(m.sha512)) process.exit(1); process.stdout.write(u.href+"\n"+m.sha512+"\n"+m.version)' "$AGY_TMP/manifest.json" > "$AGY_TMP/metadata" || { echo "Invalid official Antigravity release manifest" >&2; exit 1; }
+  AGY_URL=$(sed -n '1p' "$AGY_TMP/metadata")
+  AGY_SHA512=$(sed -n '2p' "$AGY_TMP/metadata")
+  AGY_VERSION=$(sed -n '3p' "$AGY_TMP/metadata")
+  curl -fsS --connect-timeout 15 --max-time 120 "$AGY_URL" -o "$AGY_TMP/agy.tar.gz"
+  printf '%s  %s\n' "$AGY_SHA512" "$AGY_TMP/agy.tar.gz" | sha512sum -c -
+  tar -xOzf "$AGY_TMP/agy.tar.gz" antigravity > "$AGY_TMP/agy"
+  chmod 0700 "$AGY_TMP/agy"
+  [ "$(HOME="$AGY_TMP" "$AGY_TMP/agy" --version)" = "$AGY_VERSION" ] || { echo "Installed Antigravity launcher verification failed" >&2; exit 1; }
+  mkdir -p "$AGY_ROOT/bin"
+  install -m 0755 "$AGY_TMP/agy" "$AGY_ROOT/bin/agy"
+  echo "Installed Antigravity $AGY_VERSION"
+fi
 INSTALL_DIR=$(root_path /opt/burrow-host-gateway)
 CONFIG_DIR=$(root_path /etc/burrow-host-gateway)
 STATE_DIR=$(root_path /var/lib/burrow-host-gateway)
@@ -148,6 +175,7 @@ rollback() {
   set +e
   restore_failed=false
   trap - EXIT HUP INT TERM
+  [ -z "${AGY_TMP:-}" ] || rm -rf "$AGY_TMP"
   if [ "$switched" = true ]; then
     if [ "$restart_attempted" = true ] && ! stop_and_verify; then
       echo "Cannot stop failed candidate; recovery assets retained at $transaction" >&2
@@ -189,6 +217,7 @@ validate_package "$tmp"
 [ "$WITH_CODEX" = false ] || touch "$tmp/.with-codex"
 [ "$WITH_CLAUDE" = false ] || touch "$tmp/.with-claude"
 [ "$WITH_GEMINI" = false ] || touch "$tmp/.with-gemini"
+[ "$WITH_ANTIGRAVITY" = false ] || touch "$tmp/.with-antigravity"
 find "$tmp" -type d -exec chmod 0755 {} +
 find "$tmp" -type f -exec chmod 0644 {} +
 chmod 0755 "$tmp/cli.mjs" "$tmp/node-goblin.mjs" "$tmp/deploy/"*.sh "$tmp/deploy/node-goblin"
@@ -224,6 +253,7 @@ if [ "$RESTART" = true ]; then
 fi
 switched=false
 service_stopped=false
+[ -z "${AGY_TMP:-}" ] || rm -rf "$AGY_TMP"
 trap - EXIT HUP INT TERM
 rm -rf "$transaction"
 if [ "$RESTART" = true ]; then
