@@ -256,8 +256,28 @@ export function createOperationCorrelationStore(settings, { terminalLimit = 256 
         if (existing && (existing.requestDigest !== digest || existing.targetId !== request.targetId || existing.kind !== kind)) {
           throw Object.assign(new Error('operation_correlation_conflict'), { code: 'operation_correlation_conflict' });
         }
-        return existing || writeRecord(records, { operationId: request.operationId, parentRunId: request.parentRunId, toolCallId: request.toolCallId,
+        // A second admission permanently revokes the first attempt's right
+        // to roll back. No pre-existing dispatch is proof of non-execution.
+        if (existing) {
+          if (!existing.reservation) return existing;
+          const shared = { ...existing };
+          delete shared.reservation;
+          return writeRecord(records, shared);
+        }
+        return writeRecord(records, { reservation: crypto.randomUUID(), operationId: request.operationId, parentRunId: request.parentRunId, toolCallId: request.toolCallId,
           targetId: request.targetId, kind, requestDigest: digest, state: 'dispatching', terminalReference: null, updatedAt: new Date().toISOString() });
+      });
+    },
+    releaseUnsent(ticket) {
+      return transact(async () => {
+        if (!ticket?.reservation) return false;
+        const records = await read();
+        const index = records.findIndex(row => row.operationId === ticket.operationId &&
+          row.state === 'dispatching' && row.reservation === ticket.reservation);
+        if (index < 0) return false;
+        records.splice(index, 1);
+        await settings.set(OPERATIONS_NAME, records);
+        return true;
       });
     },
     terminal(operationId, dispatch) {
@@ -266,7 +286,9 @@ export function createOperationCorrelationStore(settings, { terminalLimit = 256 
         const existing = records.find((entry) => entry.operationId === operationId);
         if (!existing) throw Object.assign(new Error('operation_correlation_missing'), { code: 'operation_correlation_missing' });
         const result = dispatch?.response?.result || {};
-        return writeRecord(records, { ...existing, state: 'terminal', terminalReference: {
+        const completed = { ...existing };
+        delete completed.reservation;
+        return writeRecord(records, { ...completed, state: 'terminal', terminalReference: {
           operationId: result.operationId || operationId, replay: result.replay === true,
           outcomeDigest: requestDigest(result.outcome ?? null),
         }, updatedAt: new Date().toISOString() });
@@ -324,6 +346,15 @@ export function shellExecResult(request, dispatch) {
 /** Adapt the backend's correlated remote request to the existing gateway controller service. */
 export function createProcessController(service, { logger = console, operationStore = null } = {}) {
   if (!service || typeof service.dispatchProcessExec !== 'function' || typeof service.dispatchCancel !== 'function') throw new Error('controller_service_invalid');
+  async function admissionError(error, ticket, dispatched, terminal) {
+    if (terminal) error.operationState = 'terminal';
+    else if (!dispatched || error.operationState === 'not-started') {
+      if (ticket === undefined || !operationStore?.releaseUnsent) error.operationState = 'not-started';
+      else if (ticket && await operationStore.releaseUnsent(ticket).catch(() => false)) error.operationState = 'not-started';
+      else delete error.operationState;
+    }
+    return error;
+  }
   return Object.freeze({
     describeHost: targetId => service.describeHost?.(targetId) ?? null,
     async listHosts() {
@@ -336,7 +367,7 @@ export function createProcessController(service, { logger = console, operationSt
       return dispatch.response.result;
     },
     async executeProcess(request = {}, { abortSignal = null } = {}) {
-      let dispatched = false, terminal = false;
+      let dispatched = false, terminal = false, ticket;
       try {
         const operationId = String(request.operationId ?? '').trim();
         const targetId = String(request.targetId ?? '').trim();
@@ -363,7 +394,8 @@ export function createProcessController(service, { logger = console, operationSt
           });
         };
         abortSignal?.throwIfAborted();
-        await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'process', params);
+        ticket = null; // An uncertain begin must not claim non-dispatch.
+        ticket = await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'process', params);
         abortSignal?.throwIfAborted();
         // Values exist only in this transient dispatch object. The listener binds
         // them to its authenticated connection and generated request id.
@@ -387,13 +419,11 @@ export function createProcessController(service, { logger = console, operationSt
           abortSignal?.removeEventListener?.('abort', cancel);
         }
       } catch (error) {
-        if (!dispatched) error.operationState = 'not-started';
-        else if (terminal) error.operationState = 'terminal';
-        throw error;
+        throw await admissionError(error, ticket, dispatched, terminal);
       }
     },
     async executeNativeFilesystem(request = {}, { abortSignal = null } = {}) {
-      let dispatched = false, terminal = false;
+      let dispatched = false, terminal = false, ticket;
       try {
         const operationId = String(request.operationId ?? '').trim();
         const targetId = String(request.targetId ?? '').trim();
@@ -405,7 +435,8 @@ export function createProcessController(service, { logger = console, operationSt
         let cancelPromise = null;
         const cancel = () => { if (!cancelPromise) cancelPromise = Promise.resolve(service.dispatchCancel(gatewayId, operationId)).catch((error) => logger.warn?.('Node Goblin cancellation dispatch failed: cancellation_dispatch_failed')); };
         abortSignal?.throwIfAborted();
-        await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'filesystem', params);
+        ticket = null; // An uncertain begin must not claim non-dispatch.
+        ticket = await operationStore?.begin({ operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId }, 'filesystem', params);
         abortSignal?.throwIfAborted();
         let dispatchPromise;
         try { dispatched = true; dispatchPromise = service.dispatchFilesystem(gatewayId, { ...params, ...(telemetryConfiguration ? { telemetryConfiguration } : {}) }); }
@@ -425,9 +456,7 @@ export function createProcessController(service, { logger = console, operationSt
           return { ...dispatch.response.result.outcome, operationId, targetId, parentRunId: request.parentRunId, toolCallId: request.toolCallId, execution: { kind: 'remote', targetId } };
         } finally { abortSignal?.removeEventListener?.('abort', cancel); }
       } catch (error) {
-        if (!dispatched) error.operationState = 'not-started';
-        else if (terminal) error.operationState = 'terminal';
-        throw error;
+        throw await admissionError(error, ticket, dispatched, terminal);
       }
     },
   });
@@ -541,6 +570,25 @@ export async function createControllerService({ settings, secrets, listenerFacto
   // A durable intent blocks interrupted identities on restart until an explicit
   // new mutation succeeds. Never recover uncertain trust by admitting it.
   let trustQueue = Promise.resolve();
+  // A row key selects a snapshot, never grants authority. Rotate on trust
+  // writes (including same-ID HMAC replacement) and controller restart.
+  const instance = crypto.randomUUID();
+  const revisions = new Map();
+  const rowKey = (kind, row) => createHash('sha256').update(JSON.stringify([
+    instance, kind, kind === 'trusted' ? revisions.get(row.gatewayId) : null, row.gatewayId, row.controllerId,
+    row.method, row.status, row.nonce, row.generation, row.publicKey, row.pairingCode,
+  ])).digest('hex');
+  const pendingRows = () => listener?.listPending?.() ?? pendingPairings(settings);
+  const settingsRows = async kind => {
+    const rows = kind === 'pending' ? await pendingRows() : await configuredGatewayIdentities(settings, secrets);
+    return rows.map(row => ({ ...row, actionKey: rowKey(kind, row) }));
+  };
+  const stale = () => problem('gateway_action_stale', 409);
+  const checkRow = async (kind, id, key) => {
+    const rows = await settingsRows(kind);
+    const matches = rows.filter(row => row.gatewayId === id || row.actionKey === key);
+    if (matches.length !== 1 || matches[0].gatewayId !== id || matches[0].actionKey !== key) throw stale();
+  };
   const generations = new Map();
   const generation = (id) => generations.get(id) || 0;
   const invalidate = (id) => generations.set(id, generation(id) + 1);
@@ -550,6 +598,7 @@ export async function createControllerService({ settings, secrets, listenerFacto
     return result;
   };
   const intent = async (id, active) => {
+    revisions.set(id, crypto.randomUUID());
     const ids = new Set(await settings.get('controllerTrustMutations', []));
     if (active) ids.add(id); else ids.delete(id);
     await settings.set('controllerTrustMutations', [...ids]);
@@ -592,12 +641,15 @@ export async function createControllerService({ settings, secrets, listenerFacto
         throw controllerError(startError || 'controller_listener_closed', startReason);
       }
     },
-    listPendingPairings: async () => listener?.listPending?.() ?? await pendingPairings(settings),
-    approvePairing(gatewayId) {
+    listPendingPairings: pendingRows,
+    settingsRows: kind => kind === 'pending' ? settingsRows(kind) : transact(() => settingsRows(kind)),
+    approvePairing(gatewayId, key) {
       const token = generation(gatewayId);
       return transact(async () => {
         if (generation(gatewayId) !== token) throw Object.assign(new Error('pairing_commit_failed'), { code: 'pairing_commit_failed' });
+        if (key !== undefined) await checkRow('pending', gatewayId, key);
         const pairing = listener?.preparePendingApproval?.(gatewayId);
+        if (key !== undefined && (!pairing || rowKey('pending', pairing) !== key)) throw stale();
         if (!pairing) throw Object.assign(new Error('pairing_not_found'), { code: 'pairing_not_found' });
         const publicKeyName = `controller.gateway.publicKey.${gatewayId}`;
         const previousGateways = await settings.get(CONTROLLER_GATEWAYS_NAME, []);
@@ -633,19 +685,37 @@ export async function createControllerService({ settings, secrets, listenerFacto
         return { gatewayId: pairing.gatewayId, controllerId: pairing.controllerId, pairingCode: pairing.pairingCode, status: 'approved', trusted: true };
       });
     },
-    rejectPairing(gatewayId) {
+    rejectPairing(gatewayId, key) {
       const requested = listener?.pending?.get(gatewayId) || listener?.preparePendingApproval?.(gatewayId);
-      invalidate(gatewayId);
+      if (key !== undefined && requested && rowKey('pending', requested) !== key) throw stale();
+      // A matching live rejection must still interrupt an approval in flight.
+      if (key === undefined || requested) invalidate(gatewayId);
       return transact(async () => {
+        if (key !== undefined) {
+          await checkRow('pending', gatewayId, key);
+          if (!requested) invalidate(gatewayId);
+        }
         const pairing = requested || (await pendingPairings(settings)).find((entry) => entry.gatewayId === gatewayId);
         if (!pairing) throw Object.assign(new Error('pairing_not_found'), { code: 'pairing_not_found' });
-        await settings.set(PENDING_PAIRINGS_NAME, (await pendingPairings(settings)).filter((entry) => entry.gatewayId !== gatewayId));
+        const remaining = (await pendingPairings(settings)).filter(entry => entry.gatewayId !== gatewayId);
+        const checkLive = () => {
+          if (key === undefined || !listener?.pending) return;
+          const current = listener.pending.get(gatewayId);
+          if (!current || rowKey('pending', current) !== key) throw stale();
+        };
+        checkLive();
+        await settings.set(PENDING_PAIRINGS_NAME, remaining);
+        checkLive();
         return listener?.rejectPending?.(gatewayId) || { ...pairing, status: 'rejected' };
       });
     },
-    setGatewayTrust(identity, secret) {
-      invalidate(identity.gatewayId);
+    setGatewayTrust(identity, secret, key) {
+      if (key === undefined) invalidate(identity.gatewayId);
       return transact(async () => {
+        if (key !== undefined) {
+          await checkRow('trusted', identity.gatewayId, key);
+          invalidate(identity.gatewayId);
+        }
         const id = identity.gatewayId;
         await intent(id, true);
         listener?.revokeGateway?.(id);
@@ -699,9 +769,13 @@ export async function createControllerService({ settings, secrets, listenerFacto
       if (!listening) return { configured: 0, succeeded: 0, failed: 0, controllerRunning: false };
       return listener.configureTelemetry(telemetryConfiguration);
     },
-    revokeGateway(gatewayId) {
-      invalidate(gatewayId);
+    revokeGateway(gatewayId, key) {
+      if (key === undefined) invalidate(gatewayId);
       return transact(async () => {
+        if (key !== undefined) {
+          await checkRow('trusted', gatewayId, key);
+          invalidate(gatewayId);
+        }
         await intent(gatewayId, true);
         const removed = listener?.revokeGateway?.(gatewayId) ?? false;
         await settings.set(CONTROLLER_GATEWAYS_NAME, (await settings.get(CONTROLLER_GATEWAYS_NAME, [])).filter((entry) => entry.gatewayId !== gatewayId));
@@ -772,11 +846,11 @@ export async function activate({ api, settings, secrets, logger, processExecutio
     await secrets.clear?.('controller.tls.key'); await secrets.clear?.('controller.tls.cert'); await secrets.clear?.('controller.tls.ca'); await settings.delete?.(TLS_METADATA_NAME);
     return { ok: true, restartRequired: true, warning: 'TLS replacement changes certificate pins; existing key-paired hosts may require verified unpair/re-pair. The controller cannot diagnose a remote pin mismatch.' };
   });
-  api.get('/pairings', async () => ({ ok: true, pairings: await service.listPendingPairings?.() ?? [] }));
-  api.post('/pairings/:gatewayId/approve', async ({ params }) => ({ ok: true, pairing: await service.approvePairing(cleanId(params.gatewayId)) }));
-  api.post('/pairings/:gatewayId/reject', async ({ params }) => ({ ok: true, pairing: await service.rejectPairing(cleanId(params.gatewayId)) }));
-  api.get('/gateway-trust', async () => ({ ok: true, gateways: await configuredGatewayIdentities(settings, secrets) }));
-  api.put('/gateway-trust/:gatewayId', async ({ params, body = {} }) => {
+  api.get('/pairings', async ({ query } = {}) => ({ ok: true, pairings: query?.actions === '1' ? await service.settingsRows('pending') : await service.listPendingPairings?.() ?? [] }));
+  api.post('/pairings/:gatewayId/approve', async ({ params, query }) => ({ ok: true, pairing: await service.approvePairing(cleanId(params.gatewayId), query?.actionKey) }));
+  api.post('/pairings/:gatewayId/reject', async ({ params, query }) => ({ ok: true, pairing: await service.rejectPairing(cleanId(params.gatewayId), query?.actionKey) }));
+  api.get('/gateway-trust', async ({ query } = {}) => ({ ok: true, gateways: query?.actions === '1' ? await service.settingsRows('trusted') : await configuredGatewayIdentities(settings, secrets) }));
+  api.put('/gateway-trust/:gatewayId', async ({ params, query, body = {} }) => {
     const identity = cleanGatewayIdentity(body, params.gatewayId);
     const effective = (await configuredGatewayIdentities(settings, secrets)).find((entry) => entry.gatewayId === identity.gatewayId);
     if (effective?.method === 'ed25519' || await secrets?.get?.(`controller.gateway.publicKey.${identity.gatewayId}`)) {
@@ -784,14 +858,14 @@ export async function activate({ api, settings, secrets, logger, processExecutio
     }
     const secret = String(body.secret ?? '');
     if (!secret.trim()) throw problem('gateway_secret_required');
-    await service.setGatewayTrust(identity, secret);
+    await service.setGatewayTrust(identity, secret, query?.actionKey);
     return { ok: true, gateway: { ...identity, status: 'approved', approved: true, revoked: false, trusted: true, method: 'hmac' }, restartRequired: true };
   });
-  api.delete('/gateway-trust/:gatewayId', async ({ params }) => {
+  api.delete('/gateway-trust/:gatewayId', async ({ params, query }) => {
     const gatewayId = cleanId(params.gatewayId);
     const current = await configuredGatewayIdentities(settings, secrets);
     const existing = current.find((entry) => entry.gatewayId === gatewayId);
-    await service.revokeGateway(gatewayId);
+    await service.revokeGateway(gatewayId, query?.actionKey);
     return { ok: true, gateway: { gatewayId, controllerId: existing?.controllerId || 'controller', status: 'revoked', approved: false, revoked: true, trusted: false, method: existing?.method || null }, restartRequired: true };
   });
   api.get('/gateways', () => ({ ok: true, gateways: service.listGateways?.() ?? service.listLiveGateways() }));
