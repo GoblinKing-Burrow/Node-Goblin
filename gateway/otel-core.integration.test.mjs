@@ -194,6 +194,15 @@ test('Core settings and registry -> installed child mod -> authenticated TLS gat
     resources.hosts.push(...hosts);
     assert.equal(hosts.length, 1); assert.equal(hosts[0].status, 'loaded', hosts[0].error);
     assert.ok(hosts[0].host.child.connected); assert.notEqual(hosts[0].host.child.pid, process.pid);
+    const host = hosts[0].host;
+    assert.equal(host.hasAgentDeletedHandler, true);
+    const beforeDeletion = structuredClone(modStore.settings);
+    for (const ownerModId of [null, 'other-mod']) {
+      const event = { eventId: crypto.randomUUID(), agentId: 'gateway-1', ownerModId, deletedAt: new Date().toISOString() };
+      for (let i = 0; i < 2; i++) assert.deepEqual(await host.invoke('agent-deleted', event), { ok: true });
+      await assert.rejects(host.invoke('agent-deleted', { ...event, agentId: ' gateway-1' }));
+    }
+    assert.deepEqual(modStore.settings, beforeDeletion);
     const provider = registry.get('node-goblin'); assert.ok(provider);
     const controllerRoute = hosts[0].routes.find(route => route.method === 'GET' && route.path === '/controller');
     assert.ok(controllerRoute);
@@ -355,4 +364,49 @@ test('Core settings and registry -> installed child mod -> authenticated TLS gat
     const publicOperations = await operationsRoute.handler({ query: {} });
     noSecrets([initial, lateOld, lateOldFs, lateOldDisabled, lateNewDisabled, oldFsDisabled, newFsDisabled, runtime.status(), telemetry.status(), logs, publicGateway, publicOperations, [...modStore.settings], await fs.readFile(journalPath, 'utf8')], privateValues, 'results, activity, status, logs, correlation or gateway journal');
     for (const url of [json.base, proto.base, next.base]) noSecrets([runtime.status(), telemetry.status(), logs], [url], 'status or logs');
+
+    const dirPath = path.join(root, 'traversal');
+    await fs.mkdir(dirPath);
+    await fs.writeFile(path.join(dirPath,'a'), 'miss');
+    await fs.writeFile(path.join(dirPath,'b'), 'hit');
+    const page = (id, cursor) => fsRouter({ target: { kind: 'remote', providerId: 'node-goblin', targetId: 'gateway-1' },
+      operation: { tool: 'files_search', arguments: { dirPath, query: 'hit', maxTraversalEntries: 1, cursor } } },
+      { operationId: id, parentRunId: 'walk-run', toolCallId: id });
+    const firstPage = await page('walk-one');
+    assert.ok(firstPage.hasMore && firstPage.nextCursor, JSON.stringify(firstPage));
+    assert.deepEqual(firstPage.matches, []);
+    const lastPage = await page('walk-two', firstPage.nextCursor);
+    assert.equal(lastPage.hasMore, false);
+    assert.equal(lastPage.matches[0].filePath, 'b');
+
+    // Exercise the model-facing receipt, not just the gateway response. A cursor
+    // must not advance beyond the rows in the compact continuation evidence.
+    const { createNativeToolExecutor } = await coreImport('src/native-tool-executor.mjs');
+    const { compactPromptEvidenceResult } = await coreImport('src/tool-loop-detection.mjs');
+    const { serializeContinuationEvidence } = await coreImport('src/continuation-evidence.mjs');
+    const executeWalk = createNativeToolExecutor({ agentId: 'owner', sessionId: 'fixture', executionRoot: dirPath,
+      executionContext: { processExecutionTarget: { kind: 'remote', providerId: 'node-goblin', targetId: 'gateway-1' },
+        processExecutionController: provider, parentRunId: 'receipt-run' } });
+    const expected = Array.from({length: 43}, (_, i) => `hit-${String(i).padStart(2,'0')}`);
+    for (const name of expected) await fs.writeFile(path.join(dirPath, name), name);
+    for (const tool of ['files_search', 'files_find']) {
+      const seen = [];
+      let cursor;
+      for (let i = 0; i < 50; i++) {
+        const { result } = await executeWalk({ tool, toolCallId: `${tool}-${i}`, query: 'hit-', pattern: 'hit-*', cursor,
+          ...(tool === 'files_find' ? { maxEntries: 500 } : {}) });
+        assert.ok(result.ok, JSON.stringify(result));
+        const render = item => JSON.parse(serializeContinuationEvidence({toolResults:[item], buildPrompt:s=>s}).split('\n\n')[1]);
+        const receipt = render(compactPromptEvidenceResult(result));
+        const rows = item => item.paths ?? item.matches.map(m => m.filePath);
+        assert.deepEqual(rows(render(result)), rows(result));
+        assert.deepEqual(rows(receipt), rows(result));
+        seen.push(...rows(receipt));
+        assert.equal(receipt.hasMore, result.hasMore);
+        if (!receipt.hasMore) break;
+        assert.ok(receipt.nextCursor && receipt.nextCursor !== cursor);
+        cursor = receipt.nextCursor;
+      }
+      assert.deepEqual(seen, expected);
+    }
   });
